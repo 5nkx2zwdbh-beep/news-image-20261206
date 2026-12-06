@@ -5,6 +5,7 @@
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
 
 const LIMIT_BYTES = 1024 * 1024;
 const LIMIT_SIDE = 1024;
@@ -32,9 +33,14 @@ function inspectPng(buf: Buffer): { width: number; height: number } {
   const height = buf.readUInt32BE(20);
   if (width < 1 || height < 1 || width > LIMIT_SIDE || height > LIMIT_SIDE)
     throw new Error(`entry.png is ${width}x${height}, outside 1..${LIMIT_SIDE} per side`);
+  const bitDepth = buf[24];
+  const colorType = buf[25];
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[colorType];
+  if (channels === undefined || ![1, 2, 4, 8, 16].includes(bitDepth))
+    throw new Error(`entry.png has color type ${colorType} at ${bitDepth} bits, not a plain PNG layout`);
 
   let offset = 8;
-  let sawData = false;
+  const idat: Buffer[] = [];
   for (;;) {
     if (offset + 12 > buf.length)
       throw new Error('entry.png ends inside a chunk header');
@@ -45,13 +51,21 @@ function inspectPng(buf: Buffer): { width: number; height: number } {
     const kind = buf.toString('ascii', offset + 4, offset + 8);
     if (buf.readUInt32BE(chunkEnd - 4) !== crc32(buf, offset + 4, chunkEnd - 4))
       throw new Error(`entry.png chunk ${kind} fails its CRC32 check`);
-    if (kind === 'IDAT') sawData = true;
+    if (kind === 'IDAT') idat.push(buf.subarray(offset + 8, chunkEnd - 4));
     offset = chunkEnd;
     if (kind === 'IEND') break;
   }
   if (offset !== buf.length)
     throw new Error('entry.png carries trailing bytes after IEND');
-  if (!sawData) throw new Error('entry.png contains no IDAT image data');
+  if (idat.length === 0)
+    throw new Error('entry.png contains no IDAT image data');
+  // CRCs alone cannot catch image data that was corrupted and re-checksummed,
+  // so inflate the IDAT stream and require exactly one filter byte plus one
+  // packed scanline of pixels per row.
+  const rowBytes = 1 + Math.ceil((width * channels * bitDepth) / 8);
+  const raw = inflateSync(Buffer.concat(idat));
+  if (raw.length !== rowBytes * height)
+    throw new Error(`entry.png inflates to ${raw.length} bytes, not ${rowBytes * height} for ${width}x${height}`);
   return { width, height };
 }
 
